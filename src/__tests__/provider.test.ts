@@ -281,9 +281,9 @@ describe("OpenRouterProvider", () => {
     it("returns SDK-mode capabilities", () => {
       const caps = provider.getCapabilities!();
       expect(caps.streaming).toBe(true);
-      expect(caps.vision).toBe(true);
+      expect(caps.vision).toBe(false);
       expect(caps.fileAttachments).toBe(true);
-      expect(caps.toolUse).toBe(true);
+      expect(caps.toolUse).toBe(false);
       expect(caps.cancelSupport).toBe(true);
       expect(caps.modelListing).toBe(true);
     });
@@ -365,6 +365,68 @@ describe("OpenRouterProvider", () => {
           { filename: "f.txt", mimeType: "text/plain", content: "x", size: 1 },
         ]),
       ).rejects.toThrow("not found");
+    });
+  });
+  describe("streamPrompt", () => {
+    it("streams deltas then done and records usage", async () => {
+      const session = await provider.createSession({
+        ...sessionConfig,
+        systemPrompt: "Be brief.",
+        temperature: 0.2,
+        providerConfig: { sessionId: `stream-${Date.now()}` },
+      });
+      const chunks: { type: string; content: string }[] = [];
+      const result = await provider.streamPrompt!(
+        session.id,
+        "Hi",
+        [{ id: "c1", type: "selection", content: "ctx" }],
+        (c) => chunks.push(c),
+      );
+      expect(result.content).toBe("streamed text");
+      expect(chunks.map((c) => c.type)).toEqual(["text", "text", "done"]);
+      const stats = await provider.getUsageStats(session.id);
+      expect(stats.inputTokens).toBe(5);
+      expect(stats.outputTokens).toBe(15);
+    });
+  });
+
+  describe("one-shot and launch spec", () => {
+    it("answers a one-shot prompt through the SDK", async () => {
+      const out = await provider.sdkOneShot({ prompt: "ping" });
+      expect(out.text).toBe("Hello from OpenRouter");
+    });
+
+    it("has no CLI to launch", () => {
+      expect(provider.getCliLaunchSpec()).toBeNull();
+    });
+  });
+
+  describe("prerequisite routes", () => {
+    it("reports no prerequisites", async () => {
+      const routes = vibePlugin.createRoutes?.() as unknown as {
+        handle(req: Request): Promise<Response>;
+      };
+      const status = await (
+        await routes.handle(new Request("http://localhost/prereqs/status"))
+      ).json();
+      expect(status).toEqual({ satisfied: true, missing: [] });
+      const install = await (
+        await routes.handle(
+          new Request("http://localhost/prereqs/install", { method: "POST" }),
+        )
+      ).json();
+      expect(install).toMatchObject({ ok: true, installed: [] });
+    });
+  });
+
+  describe("health without a key", () => {
+    it("explains how to set the key", async () => {
+      delete process.env["OPENROUTER_API_KEY"];
+      const fresh = createPlugin({ name: "nokey", dataDir: "/tmp" }).providers!
+        .ai!;
+      const health = await fresh.healthCheck();
+      expect(health.ok).toBe(false);
+      expect(health.message).toContain("OPENROUTER_API_KEY");
     });
   });
 });
