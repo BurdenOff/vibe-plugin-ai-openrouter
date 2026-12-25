@@ -24,6 +24,12 @@ AI **providers** implement the `AIProvider` contract from `@vibecontrols/vibe-pl
 
 This package is a **provider** registered against the `@vibecontrols/vibe-plugin-ai` meta plugin. Install the meta plugin first; this provider plugs into it.
 
+## Configure
+
+Set `OPENROUTER_API_KEY` in the agent config (per profile) or the environment. The plugin uses the official `@openrouter/sdk` client; OpenRouter has no CLI, so there is nothing to install. The model list comes live from `https://openrouter.ai/api/v1/models` (cached for an hour) with per-model pricing, so usage costs are reported.
+
+Each agent profile keeps its own key, sessions and settings. Prompts and attached files are sent as text, cancelling a prompt aborts the request, and the plugin does not run tool calls.
+
 ## Upstream
 
 - **OpenRouter** — <https://openrouter.ai/>
@@ -31,8 +37,8 @@ This package is a **provider** registered against the `@vibecontrols/vibe-plugin
 ## More
 
 - npm: <https://www.npmjs.com/package/@vibecontrols/vibe-plugin-ai-openrouter>
-- Source: <https://github.com/algoshred/vibe-plugin-ai-openrouter>
-- Plugin contract / SDK: <https://github.com/algoshred/vibecontrols-plugin-sdk>
+- Source: <https://github.com/BurdenOff/vibe-plugin-ai-openrouter>
+- Plugin contract / SDK: <https://github.com/BurdenOff/vibecontrols-plugin-sdk>
 - Plugin catalogue: <https://vibecontrols.com/plugins/ai-openrouter>
 
 <!-- VIBECONTROLS_OSS_BODY_END -->
@@ -47,8 +53,8 @@ This package is a **provider** registered against the `@vibecontrols/vibe-plugin
 
 - Website: <https://vibecontrols.com>
 - Documentation: <https://docs.vibecontrols.com>
-- Plugin SDK: <https://github.com/algoshred/vibecontrols-plugin-sdk>
-- All plugins: <https://github.com/algoshred?q=vibe-plugin-&type=all>
+- Plugin SDK: <https://github.com/BurdenOff/vibecontrols-plugin-sdk>
+- All plugins: <https://github.com/BurdenOff?q=vibe-plugin-&type=all>
 
 ## Credits
 

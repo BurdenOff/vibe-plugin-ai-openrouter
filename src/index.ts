@@ -12,6 +12,7 @@
  * for 1 hour) and mapped into the AIModelInfo shape.
  */
 
+import { readFileSync } from "node:fs";
 import { Elysia } from "elysia";
 import type {
   HostServices,
@@ -61,18 +62,9 @@ interface AIFileAttachment {
 }
 
 type AISessionStatus =
-  | "active"
-  | "idle"
-  | "processing"
-  | "error"
-  | "terminated";
+  "active" | "idle" | "processing" | "error" | "terminated";
 type AILogType =
-  | "input"
-  | "output"
-  | "thinking"
-  | "event"
-  | "error"
-  | "metadata";
+  "input" | "output" | "thinking" | "event" | "error" | "metadata";
 
 interface AISessionConfig {
   name: string;
@@ -334,15 +326,18 @@ interface OpenRouterStreamChunk {
 
 interface OpenRouterClient {
   chat: {
-    send(request: {
-      chatRequest: {
-        model: string;
-        messages: Array<{ role: string; content: string }>;
-        maxTokens?: number;
-        temperature?: number;
-        stream?: boolean;
-      };
-    }): Promise<OpenRouterChatResult | AsyncIterable<OpenRouterStreamChunk>>;
+    send(
+      request: {
+        chatRequest: {
+          model: string;
+          messages: Array<{ role: string; content: string }>;
+          maxTokens?: number;
+          temperature?: number;
+          stream?: boolean;
+        };
+      },
+      options?: { signal?: AbortSignal },
+    ): Promise<OpenRouterChatResult | AsyncIterable<OpenRouterStreamChunk>>;
   };
 }
 
@@ -380,8 +375,7 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
 
     const m = mod as { OpenRouter?: unknown; default?: unknown };
     const Ctor = (m.OpenRouter ?? m.default) as
-      | (new (opts: { apiKey: string }) => OpenRouterClient)
-      | undefined;
+      (new (opts: { apiKey: string }) => OpenRouterClient) | undefined;
     if (!Ctor) {
       throw new Error(
         "@openrouter/sdk did not expose an OpenRouter constructor",
@@ -406,7 +400,7 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
   async sendPrompt(
     prompt: string,
     config: AISessionConfig,
-    _signal?: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<{
     content: string;
     model: string;
@@ -419,17 +413,20 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
 
-    const result = (await client.chat.send({
-      chatRequest: {
-        model,
-        messages: this.buildMessages(prompt, config),
-        maxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
-        ...(config.temperature !== undefined
-          ? { temperature: config.temperature }
-          : {}),
-        stream: false,
+    const result = (await client.chat.send(
+      {
+        chatRequest: {
+          model,
+          messages: this.buildMessages(prompt, config),
+          maxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
+          ...(config.temperature !== undefined
+            ? { temperature: config.temperature }
+            : {}),
+          stream: false,
+        },
       },
-    })) as OpenRouterChatResult;
+      signal ? { signal } : undefined,
+    )) as OpenRouterChatResult;
 
     const durationMs = Date.now() - startTime;
     const content = result.choices
@@ -450,7 +447,7 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
     prompt: string,
     config: AISessionConfig,
     onChunk: (chunk: AIStreamChunk) => void,
-    _signal?: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<{
     content: string;
     model: string;
@@ -463,17 +460,20 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
 
-    const stream = (await client.chat.send({
-      chatRequest: {
-        model,
-        messages: this.buildMessages(prompt, config),
-        maxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
-        ...(config.temperature !== undefined
-          ? { temperature: config.temperature }
-          : {}),
-        stream: true,
+    const stream = (await client.chat.send(
+      {
+        chatRequest: {
+          model,
+          messages: this.buildMessages(prompt, config),
+          maxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
+          ...(config.temperature !== undefined
+            ? { temperature: config.temperature }
+            : {}),
+          stream: true,
+        },
       },
-    })) as AsyncIterable<OpenRouterStreamChunk>;
+      signal ? { signal } : undefined,
+    )) as AsyncIterable<OpenRouterStreamChunk>;
 
     let fullContent = "";
     let resolvedModel = model;
@@ -568,6 +568,25 @@ class OpenRouterProvider implements AIAgentProvider {
         if (trimmed) this.cachedApiKey = trimmed;
       })
       .catch(() => {});
+  }
+
+  /** Ends every session of this profile; one failing session does not stop the rest. */
+  async destroyAllSessions(): Promise<void> {
+    await Promise.all(
+      Array.from(this.sessions.keys()).map((id) =>
+        this.destroySession(id).catch(() => {}),
+      ),
+    );
+  }
+
+  /** Drops every per-profile reference so a stopped profile keeps nothing in memory. */
+  dispose(): void {
+    this.sessions.clear();
+    this.cachedApiKey = undefined;
+    this.adapter = null;
+    this.hostServices = null;
+    this.logIngester = null;
+    this.logger = null;
   }
 
   getSupportedModes(): ProviderMode[] {
@@ -830,9 +849,11 @@ class OpenRouterProvider implements AIAgentProvider {
   getCapabilities(): AIProviderCapabilities {
     return {
       streaming: true,
-      vision: true,
+      // Prompts and attached files are sent as text, and the plugin does not
+      // run tool calls, so it claims neither vision nor tool use.
+      vision: false,
       fileAttachments: true,
-      toolUse: true,
+      toolUse: false,
       mcpSupport: false,
       voiceMode: false,
       cancelSupport: true,
@@ -1074,46 +1095,70 @@ function createPrereqsRoutes() {
 }
 
 const PLUGIN_NAME = "openrouter";
-const PLUGIN_VERSION = "1.0.0";
 
-const provider = new OpenRouterProvider();
-
-const lifecycle = createLifecycleHooks({
-  name: PLUGIN_NAME,
-  telemetryEventName: "ai.provider.ready",
-  onInit: (hostServices: HostServices) => {
-    provider.setHostServices(hostServices);
-    new TelemetryEmitter(PLUGIN_NAME, PLUGIN_VERSION, hostServices).emit(
-      "ai.provider.ready",
-      { provider: PLUGIN_NAME },
-    );
-  },
-  onShutdown: () => {
-    for (const [id] of (provider as OpenRouterProvider)["sessions"]) {
-      provider.destroySession(id).catch(() => {});
+/** The version in package.json, so `vibe plugin list` shows the released version (BOFF-25807). */
+function readPackageVersion(): string {
+  try {
+    const pkgPath = new URL("../package.json", import.meta.url);
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf-8")) as {
+      version?: unknown;
+    };
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      return parsed.version.trim();
     }
-  },
-});
+  } catch {
+    /* fallback below if package.json is unavailable */
+  }
+  return "0.0.0";
+}
+
+const PLUGIN_VERSION = readPackageVersion();
 
 type OpenRouterVibePlugin = VibePlugin & {
   providers?: { ai?: AIAgentProvider };
 };
 
-export const createPlugin = (_ctx: ProfileContext): OpenRouterVibePlugin => ({
-  capabilities: {
-    secrets: "read",
-    subprocess: true,
-    gateway: false,
-    telemetry: true,
-  },
-  name: PLUGIN_NAME,
-  version: PLUGIN_VERSION,
-  description: "OpenRouter AI agent provider for VibeControls (SDK)",
-  tags: ["provider", "integration"],
-  apiPrefix: API_PREFIX,
-  prerequisites: [],
-  providers: { ai: provider },
-  createRoutes: () => createPrereqsRoutes(),
-  onServerStart: lifecycle.onServerStart,
-  onServerStop: lifecycle.onServerStop,
-});
+/**
+ * One provider per profile: each profile gets its own sessions, cached
+ * credentials, adapter and lifecycle, and stopping one profile leaves the
+ * others running (BOFF-25808, the same fix as BOFF-17650 for the other
+ * providers).
+ */
+export const createPlugin = (_ctx: ProfileContext): OpenRouterVibePlugin => {
+  const provider = new OpenRouterProvider();
+
+  const lifecycle = createLifecycleHooks({
+    name: PLUGIN_NAME,
+    telemetryEventName: "ai.provider.ready",
+    onInit: (hostServices: HostServices) => {
+      provider.setHostServices(hostServices);
+      new TelemetryEmitter(PLUGIN_NAME, PLUGIN_VERSION, hostServices).emit(
+        "ai.provider.ready",
+        { provider: PLUGIN_NAME },
+      );
+    },
+    onShutdown: async () => {
+      await provider.destroyAllSessions();
+      provider.dispose();
+    },
+  });
+
+  return {
+    capabilities: {
+      secrets: "read",
+      subprocess: true,
+      gateway: false,
+      telemetry: true,
+    },
+    name: PLUGIN_NAME,
+    version: PLUGIN_VERSION,
+    description: "OpenRouter AI agent provider for VibeControls (SDK)",
+    tags: ["provider", "integration"],
+    apiPrefix: API_PREFIX,
+    prerequisites: [],
+    providers: { ai: provider },
+    createRoutes: () => createPrereqsRoutes(),
+    onServerStart: lifecycle.onServerStart,
+    onServerStop: lifecycle.onServerStop,
+  };
+};
