@@ -4,6 +4,7 @@
  * Tests for the OpenRouterProvider class exported via the vibePlugin.
  */
 import { beforeAll, beforeEach, describe, expect, it, mock } from "bun:test";
+import { readFileSync } from "node:fs";
 
 // Mock @openrouter/sdk before importing the plugin
 mock.module("@openrouter/sdk", () => {
@@ -416,6 +417,25 @@ describe("OpenRouterProvider", () => {
         )
       ).json();
       expect(install).toMatchObject({ ok: true, installed: [] });
+    });
+  });
+
+  describe("declared abilities", () => {
+    it("asks only for the abilities an SDK-only provider uses", () => {
+      expect(vibePlugin.capabilities).toEqual({
+        secrets: "read",
+        subprocess: false,
+        gateway: false,
+        telemetry: true,
+      });
+    });
+
+    it("never starts a process, so subprocess stays false", () => {
+      const source = readFileSync(
+        new URL("../index.ts", import.meta.url),
+        "utf8",
+      );
+      expect(source).not.toMatch(/node:child_process|Bun\.spawn|\bexeca\b/);
     });
   });
 
