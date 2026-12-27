@@ -343,6 +343,43 @@ interface OpenRouterClient {
 
 type OpenRouterAuthResolver = () => Promise<string | undefined>;
 
+/** Where a key comes from; named in refusal messages (BOFF-25808). */
+const KEY_STEP =
+  "Give the agent a valid OpenRouter API key (OPENROUTER_API_KEY, from https://openrouter.ai/keys), then send the message again.";
+
+/**
+ * OpenRouter answers a wrong key with short texts such as "User not found."
+ * or "No auth credentials found", which the app showed as they were. Turn
+ * refusals into a message that names the cause and the next step
+ * (BOFF-25808). Other errors pass through unchanged.
+ */
+export function describeOpenRouterError(err: unknown): unknown {
+  const status =
+    err !== null &&
+    typeof err === "object" &&
+    typeof (err as { statusCode?: unknown }).statusCode === "number"
+      ? (err as { statusCode: number }).statusCode
+      : undefined;
+  const raw = err instanceof Error ? err.message : String(err);
+  let text: string | undefined;
+  if (
+    status === 401 ||
+    /User not found|No auth credentials|invalid (api )?key|Missing Authentication/i.test(
+      raw,
+    )
+  ) {
+    text = `OpenRouter refused the API key (${status ?? 401}: ${raw}). Next step: ${KEY_STEP}`;
+  } else if (status === 403) {
+    text = `OpenRouter refused this request for the key (403: ${raw}). Next step: check the key's limits and allowed models at https://openrouter.ai/keys, or pick another model.`;
+  } else if (status === 402) {
+    text = `The OpenRouter account has no credits left for this model (402: ${raw}). Next step: add credits at https://openrouter.ai/settings/credits, or pick a free model.`;
+  }
+  if (!text) return err;
+  const described = new Error(text, { cause: err });
+  described.name = "OpenRouterRequestError";
+  return described;
+}
+
 class OpenRouterSdkAdapter implements ProviderAdapter {
   readonly mode: ProviderMode = "sdk";
   private client: OpenRouterClient | null = null;
@@ -413,20 +450,25 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
 
-    const result = (await client.chat.send(
-      {
-        chatRequest: {
-          model,
-          messages: this.buildMessages(prompt, config),
-          maxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
-          ...(config.temperature !== undefined
-            ? { temperature: config.temperature }
-            : {}),
-          stream: false,
+    let result: OpenRouterChatResult;
+    try {
+      result = (await client.chat.send(
+        {
+          chatRequest: {
+            model,
+            messages: this.buildMessages(prompt, config),
+            maxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
+            ...(config.temperature !== undefined
+              ? { temperature: config.temperature }
+              : {}),
+            stream: false,
+          },
         },
-      },
-      signal ? { signal } : undefined,
-    )) as OpenRouterChatResult;
+        signal ? { signal } : undefined,
+      )) as OpenRouterChatResult;
+    } catch (err) {
+      throw describeOpenRouterError(err);
+    }
 
     const durationMs = Date.now() - startTime;
     const content = result.choices
@@ -460,20 +502,31 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
 
-    const stream = (await client.chat.send(
-      {
-        chatRequest: {
-          model,
-          messages: this.buildMessages(prompt, config),
-          maxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
-          ...(config.temperature !== undefined
-            ? { temperature: config.temperature }
-            : {}),
-          stream: true,
+    let stream: AsyncIterable<OpenRouterStreamChunk>;
+    try {
+      stream = (await client.chat.send(
+        {
+          chatRequest: {
+            model,
+            messages: this.buildMessages(prompt, config),
+            maxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
+            ...(config.temperature !== undefined
+              ? { temperature: config.temperature }
+              : {}),
+            stream: true,
+          },
         },
-      },
-      signal ? { signal } : undefined,
-    )) as AsyncIterable<OpenRouterStreamChunk>;
+        signal ? { signal } : undefined,
+      )) as AsyncIterable<OpenRouterStreamChunk>;
+    } catch (err) {
+      const described = describeOpenRouterError(err);
+      onChunk({
+        type: "error",
+        content:
+          described instanceof Error ? described.message : "stream error",
+      });
+      throw described;
+    }
 
     let fullContent = "";
     let resolvedModel = model;
@@ -496,11 +549,13 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
         }
       }
     } catch (err) {
+      const described = describeOpenRouterError(err);
       onChunk({
         type: "error",
-        content: err instanceof Error ? err.message : "stream error",
+        content:
+          described instanceof Error ? described.message : "stream error",
       });
-      throw err;
+      throw described;
     }
 
     onChunk({ type: "done", content: "" });
