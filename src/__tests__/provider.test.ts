@@ -12,6 +12,14 @@ mock.module("@openrouter/sdk", () => {
     chat = {
       send: mock(
         (req: { chatRequest: { stream?: boolean; model: string } }) => {
+          if (req.chatRequest.model === "refused/key") {
+            // What @openrouter/sdk throws for a wrong key (UnauthorizedResponseError).
+            const err = Object.assign(new Error("User not found."), {
+              statusCode: 401,
+              name: "UnauthorizedResponseError",
+            });
+            return Promise.reject(err);
+          }
           if (req.chatRequest.stream) {
             // Async iterable streaming chunks
             const chunks = [
@@ -78,7 +86,7 @@ beforeAll(() => {
   }) as unknown as typeof fetch;
 });
 
-const { createPlugin } = await import("../index.js");
+const { createPlugin, describeOpenRouterError } = await import("../index.js");
 const vibePlugin = createPlugin({ name: "test", dataDir: "/tmp" });
 
 const provider = vibePlugin.providers!.ai!;
@@ -197,6 +205,56 @@ describe("OpenRouterProvider", () => {
   });
 
   // ── sendPrompt ──────────────────────────────────────────────────
+
+  describe("refused key (BOFF-25808)", () => {
+    it("names the cause and the next step instead of 'User not found.'", async () => {
+      const session = await provider.createSession({
+        ...sessionConfig,
+        model: "refused/key",
+        providerConfig: { sessionId: `refused-${Date.now()}` },
+      });
+      const err = await provider
+        .sendPrompt(session.id, "hi")
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      const msg = (err as Error).message;
+      expect(msg).toContain(
+        "OpenRouter refused the API key (401: User not found.)",
+      );
+      expect(msg).toContain("OPENROUTER_API_KEY");
+      expect(msg).not.toContain("test-key-123");
+    });
+
+    it("streams the same message as an error chunk", async () => {
+      const session = await provider.createSession({
+        ...sessionConfig,
+        model: "refused/key",
+        providerConfig: { sessionId: `refused-stream-${Date.now()}` },
+      });
+      const chunks: { type: string; content: string }[] = [];
+      await expect(
+        provider.streamPrompt!(session.id, "hi", undefined, (c) =>
+          chunks.push(c),
+        ),
+      ).rejects.toThrow(/OpenRouter refused the API key/);
+      expect(
+        chunks.some((c) => c.type === "error" && /Next step/.test(c.content)),
+      ).toBe(true);
+    });
+
+    it("explains 402 and 403, and leaves other errors alone", () => {
+      const e402 = describeOpenRouterError(
+        Object.assign(new Error("Insufficient credits"), { statusCode: 402 }),
+      ) as Error;
+      expect(e402.message).toContain("no credits left");
+      const e403 = describeOpenRouterError(
+        Object.assign(new Error("Key limit exceeded"), { statusCode: 403 }),
+      ) as Error;
+      expect(e403.message).toContain("403: Key limit exceeded");
+      const other = new Error("socket hang up");
+      expect(describeOpenRouterError(other)).toBe(other);
+    });
+  });
 
   describe("sendPrompt", () => {
     it("sends prompt via SDK adapter and returns response", async () => {
