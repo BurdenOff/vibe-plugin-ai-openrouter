@@ -1146,7 +1146,10 @@ export const createPlugin = (_ctx: ProfileContext): OpenRouterVibePlugin => {
   return {
     capabilities: {
       secrets: "read",
-      subprocess: true,
+      // SDK-only provider: it calls the OpenRouter HTTP API through
+      // @openrouter/sdk and never starts a process, so it does not ask the
+      // agent for the subprocess ability (BOFF-25808).
+      subprocess: false,
       gateway: false,
       telemetry: true,
     },
