@@ -756,6 +756,9 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
 
     try {
       for await (const chunk of stream) {
+        // Chunks that were already read when the request was stopped are
+        // not shown: no text arrives after Stop (BOFF-36286).
+        signal?.throwIfAborted();
         if (chunk.model) resolvedModel = chunk.model;
         if (chunk.usage) {
           inputTokens = chunk.usage.promptTokens ?? inputTokens;
