@@ -30,6 +30,12 @@ Set `OPENROUTER_API_KEY` in the agent config (per profile) or the environment. T
 
 Each agent profile keeps its own key, sessions and settings. Prompts and attached files are sent as text, cancelling a prompt aborts the request, and the plugin does not run tool calls.
 
+### Reply length
+
+When a session sets no token limit, a reply may use up to 16,384 output tokens, within the model's own output limit and the room its context window has left after the prompt. For a model that is not in the model list the limit stays 4,096. A reply that stops at the limit ends with a note saying so (send "continue" to get the rest, or raise the session's token limit), and the turn's metadata carries `truncated: true`. A reply without any answer text, for example from a reasoning model that spent the whole limit on reasoning, is reported as an error with the next step instead of an empty reply.
+
+Stopping or reloading the plugin aborts requests that are still running, so OpenRouter stops writing, and charging the key for, answers nobody receives.
+
 ## Upstream
 
 - **OpenRouter** — <https://openrouter.ai/>
