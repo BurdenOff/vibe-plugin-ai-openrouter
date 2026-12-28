@@ -482,6 +482,8 @@ export function describeOpenRouterError(err: unknown): unknown {
     text = `OpenRouter refused the API key (${status ?? 401}: ${raw}). Next step: ${KEY_STEP}`;
   } else if (status === 403) {
     text = `OpenRouter refused this request for the key (403: ${raw}). Next step: check the key's limits and allowed models at https://openrouter.ai/keys, or pick another model.`;
+  } else if (status === 402 && affordableMaxTokens(err) !== undefined) {
+    text = `The OpenRouter credits do not cover a reply of this length (402: ${raw}). Next step: add credits at https://openrouter.ai/settings/credits, lower the session's token limit, or pick a free model.`;
   } else if (status === 402) {
     text = `The OpenRouter account has no credits left for this model (402: ${raw}). Next step: add credits at https://openrouter.ai/settings/credits, or pick a free model.`;
   }
@@ -489,6 +491,47 @@ export function describeOpenRouterError(err: unknown): unknown {
   const described = new Error(text, { cause: err });
   described.name = "OpenRouterRequestError";
   return described;
+}
+
+/** Fewest output tokens worth a retry when the credits cover only a few. */
+const MIN_AFFORDABLE_TOKENS = 256;
+
+/**
+ * The output tokens the key's credits still cover, read from OpenRouter's
+ * 402 answer ("This request requires more credits, or fewer max_tokens. You
+ * requested up to 16384 tokens, but can only afford 3000."), or undefined
+ * for any other error. OpenRouter reserves credits for the whole output
+ * limit before it answers, so a higher default limit must not turn a request
+ * that the credits cover into a refusal (BOFF-36504).
+ */
+export function affordableMaxTokens(err: unknown): number | undefined {
+  const status =
+    err !== null &&
+    typeof err === "object" &&
+    typeof (err as { statusCode?: unknown }).statusCode === "number"
+      ? (err as { statusCode: number }).statusCode
+      : undefined;
+  if (status !== 402) return undefined;
+  const raw = err instanceof Error ? err.message : String(err);
+  const match = /can only afford (\d+)/i.exec(raw);
+  return match ? Number(match[1]) : undefined;
+}
+
+/**
+ * The lower limit to try once more with, when the request used the default
+ * limit (not one the session set) and the credits cover at least
+ * MIN_AFFORDABLE_TOKENS; otherwise undefined.
+ */
+function retryLimit(
+  err: unknown,
+  maxTokens: number,
+  sessionLimit: boolean,
+): number | undefined {
+  if (sessionLimit) return undefined;
+  const afford = affordableMaxTokens(err);
+  if (afford === undefined) return undefined;
+  if (afford >= maxTokens || afford < MIN_AFFORDABLE_TOKENS) return undefined;
+  return afford;
 }
 
 class OpenRouterSdkAdapter implements ProviderAdapter {
@@ -560,17 +603,15 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
     const client = await this.getClient();
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
-    const maxTokens =
+    let maxTokens =
       config.maxTokens ?? (await defaultMaxTokens(model, prompt.length));
-
-    let result: OpenRouterChatResult;
-    try {
-      result = (await client.chat.send(
+    const send = (limit: number) =>
+      client.chat.send(
         {
           chatRequest: {
             model,
             messages: this.buildMessages(prompt, config),
-            maxTokens,
+            maxTokens: limit,
             ...(config.temperature !== undefined
               ? { temperature: config.temperature }
               : {}),
@@ -578,9 +619,22 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
           },
         },
         signal ? { signal } : undefined,
-      )) as OpenRouterChatResult;
+      ) as Promise<OpenRouterChatResult>;
+
+    let result: OpenRouterChatResult;
+    try {
+      result = await send(maxTokens);
     } catch (err) {
-      throw describeOpenRouterError(err);
+      // The credits cover fewer tokens than the default limit: ask once more
+      // with what they cover, as the old 4096 default would have done.
+      const lower = retryLimit(err, maxTokens, config.maxTokens !== undefined);
+      if (lower === undefined) throw describeOpenRouterError(err);
+      maxTokens = lower;
+      try {
+        result = await send(maxTokens);
+      } catch (retryErr) {
+        throw describeOpenRouterError(retryErr);
+      }
     }
 
     const durationMs = Date.now() - startTime;
@@ -619,17 +673,15 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
     const client = await this.getClient();
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
-    const maxTokens =
+    let maxTokens =
       config.maxTokens ?? (await defaultMaxTokens(model, prompt.length));
-
-    let stream: AsyncIterable<OpenRouterStreamChunk>;
-    try {
-      stream = (await client.chat.send(
+    const send = (limit: number) =>
+      client.chat.send(
         {
           chatRequest: {
             model,
             messages: this.buildMessages(prompt, config),
-            maxTokens,
+            maxTokens: limit,
             ...(config.temperature !== undefined
               ? { temperature: config.temperature }
               : {}),
@@ -637,7 +689,24 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
           },
         },
         signal ? { signal } : undefined,
-      )) as AsyncIterable<OpenRouterStreamChunk>;
+      ) as Promise<AsyncIterable<OpenRouterStreamChunk>>;
+
+    let stream: AsyncIterable<OpenRouterStreamChunk>;
+    try {
+      try {
+        stream = await send(maxTokens);
+      } catch (err) {
+        // Refused before any text was streamed: retry once with what the
+        // credits cover (see sendPrompt).
+        const lower = retryLimit(
+          err,
+          maxTokens,
+          config.maxTokens !== undefined,
+        );
+        if (lower === undefined) throw err;
+        maxTokens = lower;
+        stream = await send(maxTokens);
+      }
     } catch (err) {
       const described = describeOpenRouterError(err);
       onChunk({

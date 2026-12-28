@@ -35,6 +35,24 @@ mock.module("@openrouter/sdk", () => {
             model: r.model,
           }));
         }
+        // OpenRouter reserves credits for the whole output limit; a key
+        // with few credits is refused with 402 above what it can afford.
+        const afford =
+          r.model === "poor/model"
+            ? 3_000
+            : r.model === "broke/model"
+              ? 100
+              : 0;
+        if (afford && (r.maxTokens ?? 0) > afford) {
+          return Promise.reject(
+            Object.assign(
+              new Error(
+                `This request requires more credits, or fewer max_tokens. You requested up to ${r.maxTokens} tokens, but can only afford ${afford}. To increase, visit https://openrouter.ai/settings/credits and upgrade to a paid account`,
+              ),
+              { statusCode: 402 },
+            ),
+          );
+        }
         const cut = r.model === "cut/model";
         const think = r.model === "think/model";
         if (r.stream) {
@@ -99,6 +117,16 @@ const MODELS = [
     id: "tiny-context/model",
     context_length: 6_000,
     top_provider: { max_completion_tokens: 0 },
+  },
+  {
+    id: "poor/model",
+    context_length: 128_000,
+    top_provider: { max_completion_tokens: 32_000 },
+  },
+  {
+    id: "broke/model",
+    context_length: 128_000,
+    top_provider: { max_completion_tokens: 32_000 },
   },
   {
     id: "think/model",
@@ -284,6 +312,61 @@ describe("a reply without answer text is an error (BOFF-36504)", () => {
     await expect(
       p.sendPrompt(await session(p, "empty/model"), "hi"),
     ).rejects.toThrow("returned an empty reply");
+  });
+});
+
+describe("a higher default limit does not refuse a key with few credits (BOFF-36504)", () => {
+  it("one-shot: retries once with the tokens the credits cover", async () => {
+    const p = provider();
+    const before = requests.length;
+    const reply = await p.sendPrompt(await session(p, "poor/model"), "hi");
+    expect(reply.content).toBe("Once upon a ti");
+    expect(requests.slice(before).map((r) => r.maxTokens)).toEqual([
+      16_384, 3_000,
+    ]);
+  });
+
+  it("streamed: retries once before any text, then streams", async () => {
+    const p = provider();
+    const before = requests.length;
+    const chunks: Array<{ type: string; content: string }> = [];
+    const reply = await p.streamPrompt(
+      await session(p, "poor/model"),
+      "hi",
+      undefined,
+      (c) => chunks.push(c),
+    );
+    expect(reply.content).toBe("Once upon a ti");
+    expect(chunks.some((c) => c.type === "error")).toBe(false);
+    expect(requests.slice(before).map((r) => r.maxTokens)).toEqual([
+      16_384, 3_000,
+    ]);
+  });
+
+  it("keeps a limit the session set and explains the refusal", async () => {
+    const p = provider();
+    const id = (
+      await p.createSession({
+        name: "t",
+        agentType: "openrouter",
+        model: "poor/model",
+        maxTokens: 5_000,
+      })
+    ).id;
+    const before = requests.length;
+    await expect(p.sendPrompt(id, "hi")).rejects.toThrow(
+      "do not cover a reply of this length",
+    );
+    expect(requests.length - before).toBe(1);
+  });
+
+  it("does not retry when the credits cover almost nothing", async () => {
+    const p = provider();
+    const before = requests.length;
+    await expect(
+      p.sendPrompt(await session(p, "broke/model"), "hi"),
+    ).rejects.toThrow("add credits at https://openrouter.ai/settings/credits");
+    expect(requests.length - before).toBe(1);
   });
 });
 
