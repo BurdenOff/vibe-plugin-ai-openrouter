@@ -240,7 +240,6 @@ interface ProviderAdapter {
 const PROVIDER_NAME = "openrouter";
 const DISPLAY_NAME = "OpenRouter";
 const DEFAULT_MODEL = "openai/gpt-4o-mini";
-const DEFAULT_MAX_TOKENS = 4096;
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["sdk"];
 const OPENROUTER_API_BASE = "https://openrouter.ai/api/v1";
@@ -263,6 +262,11 @@ interface ModelsCacheEntry {
 }
 
 let modelsCache: ModelsCacheEntry | null = null;
+
+/** Forget the cached model list, so the next request reads it again. */
+export function clearModelsCache(): void {
+  modelsCache = null;
+}
 
 function mapApiModelToInfo(m: OpenRouterApiModel): AIModelInfo {
   const inputPriceUsdPerToken = parseFloat(m.pricing?.prompt ?? "0") || 0;
@@ -299,10 +303,136 @@ async function fetchOpenRouterModels(): Promise<AIModelInfo[]> {
   return models;
 }
 
+// ── Reply length ────────────────────────────────────────────────────────
+
+/**
+ * Output tokens a reply may use when the session sets no limit. It was 4096,
+ * which cut long answers mid-word and left reasoning models no room for the
+ * answer after their reasoning (BOFF-36504). It is capped by the model's own
+ * output limit and by what is left of its context window.
+ */
+export const DEFAULT_MAX_TOKENS = 16_384;
+
+/** The limit when the model's own limits are unknown (not in the model list). */
+export const FALLBACK_MAX_TOKENS = 4_096;
+
+/** Never ask for fewer output tokens than this when the context is nearly full. */
+const MIN_MAX_TOKENS = 1_024;
+
+/** Longest wait for the model list before the fallback limit is used. */
+const MODEL_LIMITS_WAIT_MS = 3_000;
+
+/**
+ * The output limit for a request that names none: `DEFAULT_MAX_TOKENS`,
+ * within the model's own output limit and the room its context window has
+ * left after the prompt (estimated at three characters per token). The model
+ * list is cached for an hour; when it cannot be read in time the old safe
+ * limit of 4096 is used.
+ */
+export async function defaultMaxTokens(
+  model: string,
+  promptChars: number,
+): Promise<number> {
+  let models: AIModelInfo[];
+  try {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    models = await Promise.race([
+      fetchOpenRouterModels(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("model list timeout")),
+          MODEL_LIMITS_WAIT_MS,
+        );
+      }),
+    ]).finally(() => clearTimeout(timer));
+  } catch {
+    return FALLBACK_MAX_TOKENS;
+  }
+  const info = models.find((m) => m.id === model);
+  if (!info) return FALLBACK_MAX_TOKENS;
+  let limit = DEFAULT_MAX_TOKENS;
+  if (info.maxOutputTokens > 0) limit = Math.min(limit, info.maxOutputTokens);
+  if (info.contextWindow > 0) {
+    const room = info.contextWindow - Math.ceil(promptChars / 3) - 256;
+    limit = Math.min(limit, Math.max(MIN_MAX_TOKENS, room));
+  }
+  return limit;
+}
+
+/** The note added to a reply that stopped at the length limit. */
+export function lengthLimitNote(maxTokens: number): string {
+  return `\n\n[The reply stopped at the length limit of ${maxTokens} tokens. Send "continue" to get the rest, or raise the session's token limit.]`;
+}
+
+interface ReplyOutcome {
+  /** Text appended to the reply (the length-limit note), or "". */
+  note: string;
+  /** Turn metadata: why the model stopped, and whether the reply was cut. */
+  metadata: Record<string, unknown>;
+}
+
+/**
+ * A reply without answer text. It still carries the tokens OpenRouter
+ * reported, because the request was billed: the session's usage counts them
+ * (BOFF-36504).
+ */
+export class OpenRouterEmptyReplyError extends Error {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  constructor(message: string, inputTokens: number, outputTokens: number) {
+    super(message);
+    this.name = "OpenRouterEmptyReplyError";
+    this.inputTokens = inputTokens;
+    this.outputTokens = outputTokens;
+  }
+}
+
+/**
+ * Judge a finished reply (BOFF-36504). A reply cut at the length limit gets
+ * a note and `truncated: true`; a reply without any answer text is an error
+ * that names the cause, never an empty "completed" reply. A reasoning model
+ * can spend the whole limit on reasoning and write no answer at all.
+ */
+export function replyOutcome(input: {
+  model: string;
+  text: string;
+  finishReason: string | null | undefined;
+  hadReasoning: boolean;
+  maxTokens: number;
+  inputTokens?: number;
+  outputTokens?: number;
+}): ReplyOutcome {
+  const { model, text, finishReason, hadReasoning, maxTokens } = input;
+  const cut = finishReason === "length";
+  if (!text.trim()) {
+    let message: string;
+    if (hadReasoning || cut) {
+      message = `${model} spent the whole limit of ${maxTokens} output tokens on ${hadReasoning ? "reasoning" : "the reply"} and wrote no answer. Next step: raise the session's token limit, or choose a model without reasoning, then send the message again.`;
+    } else if (finishReason === "content_filter") {
+      message = `${model} returned no answer: the provider's content filter stopped it. Next step: rephrase the message, or choose another model.`;
+    } else {
+      message = `${model} returned an empty reply${finishReason ? ` (finish reason: ${finishReason})` : ""}. Next step: send the message again, or choose another model.`;
+    }
+    throw new OpenRouterEmptyReplyError(
+      `${DISPLAY_NAME}: ${message}`,
+      input.inputTokens ?? 0,
+      input.outputTokens ?? 0,
+    );
+  }
+  return {
+    note: cut ? lengthLimitNote(maxTokens) : "",
+    metadata: {
+      ...(finishReason ? { finishReason } : {}),
+      ...(cut ? { truncated: true, maxTokens } : {}),
+    },
+  };
+}
+
 // ── SDK Adapter ─────────────────────────────────────────────────────────
 
 interface OpenRouterChatChoice {
-  message?: { content?: string | null } | null;
+  message?: { content?: string | null; reasoning?: string | null } | null;
+  finishReason?: string | null;
 }
 interface OpenRouterChatResult {
   choices: OpenRouterChatChoice[];
@@ -313,7 +443,8 @@ interface OpenRouterChatResult {
   } | null;
 }
 interface OpenRouterStreamChoice {
-  delta?: { content?: string | null } | null;
+  delta?: { content?: string | null; reasoning?: string | null } | null;
+  finishReason?: string | null;
 }
 interface OpenRouterStreamChunk {
   choices: OpenRouterStreamChoice[];
@@ -371,6 +502,8 @@ export function describeOpenRouterError(err: unknown): unknown {
     text = `OpenRouter refused the API key (${status ?? 401}: ${raw}). Next step: ${KEY_STEP}`;
   } else if (status === 403) {
     text = `OpenRouter refused this request for the key (403: ${raw}). Next step: check the key's limits and allowed models at https://openrouter.ai/keys, or pick another model.`;
+  } else if (status === 402 && affordableMaxTokens(err) !== undefined) {
+    text = `The OpenRouter credits do not cover a reply of this length (402: ${raw}). Next step: add credits at https://openrouter.ai/settings/credits, lower the session's token limit, or pick a free model.`;
   } else if (status === 402) {
     text = `The OpenRouter account has no credits left for this model (402: ${raw}). Next step: add credits at https://openrouter.ai/settings/credits, or pick a free model.`;
   }
@@ -378,6 +511,47 @@ export function describeOpenRouterError(err: unknown): unknown {
   const described = new Error(text, { cause: err });
   described.name = "OpenRouterRequestError";
   return described;
+}
+
+/** Fewest output tokens worth a retry when the credits cover only a few. */
+const MIN_AFFORDABLE_TOKENS = 256;
+
+/**
+ * The output tokens the key's credits still cover, read from OpenRouter's
+ * 402 answer ("This request requires more credits, or fewer max_tokens. You
+ * requested up to 16384 tokens, but can only afford 3000."), or undefined
+ * for any other error. OpenRouter reserves credits for the whole output
+ * limit before it answers, so a higher default limit must not turn a request
+ * that the credits cover into a refusal (BOFF-36504).
+ */
+export function affordableMaxTokens(err: unknown): number | undefined {
+  const status =
+    err !== null &&
+    typeof err === "object" &&
+    typeof (err as { statusCode?: unknown }).statusCode === "number"
+      ? (err as { statusCode: number }).statusCode
+      : undefined;
+  if (status !== 402) return undefined;
+  const raw = err instanceof Error ? err.message : String(err);
+  const match = /can only afford (\d+)/i.exec(raw);
+  return match ? Number(match[1]) : undefined;
+}
+
+/**
+ * The lower limit to try once more with, when the request used the default
+ * limit (not one the session set) and the credits cover at least
+ * MIN_AFFORDABLE_TOKENS; otherwise undefined.
+ */
+function retryLimit(
+  err: unknown,
+  maxTokens: number,
+  sessionLimit: boolean,
+): number | undefined {
+  if (sessionLimit) return undefined;
+  const afford = affordableMaxTokens(err);
+  if (afford === undefined) return undefined;
+  if (afford >= maxTokens || afford < MIN_AFFORDABLE_TOKENS) return undefined;
+  return afford;
 }
 
 class OpenRouterSdkAdapter implements ProviderAdapter {
@@ -449,15 +623,19 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
     const client = await this.getClient();
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
-
-    let result: OpenRouterChatResult;
-    try {
-      result = (await client.chat.send(
+    let maxTokens =
+      config.maxTokens ??
+      (await defaultMaxTokens(
+        model,
+        prompt.length + (config.systemPrompt?.length ?? 0),
+      ));
+    const send = (limit: number) =>
+      client.chat.send(
         {
           chatRequest: {
             model,
             messages: this.buildMessages(prompt, config),
-            maxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
+            maxTokens: limit,
             ...(config.temperature !== undefined
               ? { temperature: config.temperature }
               : {}),
@@ -465,23 +643,43 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
           },
         },
         signal ? { signal } : undefined,
-      )) as OpenRouterChatResult;
+      ) as Promise<OpenRouterChatResult>;
+
+    let result: OpenRouterChatResult;
+    try {
+      result = await send(maxTokens);
     } catch (err) {
-      throw describeOpenRouterError(err);
+      // The credits cover fewer tokens than the default limit: ask once more
+      // with what they cover, as the old 4096 default would have done.
+      const lower = retryLimit(err, maxTokens, config.maxTokens !== undefined);
+      if (lower === undefined) throw describeOpenRouterError(err);
+      maxTokens = lower;
+      try {
+        result = await send(maxTokens);
+      } catch (retryErr) {
+        throw describeOpenRouterError(retryErr);
+      }
     }
 
     const durationMs = Date.now() - startTime;
-    const content = result.choices
-      .map((c) => c.message?.content ?? "")
-      .join("");
+    const text = result.choices.map((c) => c.message?.content ?? "").join("");
+    const outcome = replyOutcome({
+      model: result.model || model,
+      text,
+      finishReason: result.choices.find((c) => c.finishReason)?.finishReason,
+      hadReasoning: result.choices.some((c) => Boolean(c.message?.reasoning)),
+      maxTokens,
+      inputTokens: result.usage?.promptTokens ?? 0,
+      outputTokens: result.usage?.completionTokens ?? 0,
+    });
 
     return {
-      content,
+      content: text + outcome.note,
       model: result.model,
       inputTokens: result.usage?.promptTokens ?? 0,
       outputTokens: result.usage?.completionTokens ?? 0,
       durationMs,
-      metadata: { provider: PROVIDER_NAME, mode: "sdk" },
+      metadata: { provider: PROVIDER_NAME, mode: "sdk", ...outcome.metadata },
     };
   }
 
@@ -501,15 +699,19 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
     const client = await this.getClient();
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
-
-    let stream: AsyncIterable<OpenRouterStreamChunk>;
-    try {
-      stream = (await client.chat.send(
+    let maxTokens =
+      config.maxTokens ??
+      (await defaultMaxTokens(
+        model,
+        prompt.length + (config.systemPrompt?.length ?? 0),
+      ));
+    const send = (limit: number) =>
+      client.chat.send(
         {
           chatRequest: {
             model,
             messages: this.buildMessages(prompt, config),
-            maxTokens: config.maxTokens ?? DEFAULT_MAX_TOKENS,
+            maxTokens: limit,
             ...(config.temperature !== undefined
               ? { temperature: config.temperature }
               : {}),
@@ -517,7 +719,24 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
           },
         },
         signal ? { signal } : undefined,
-      )) as AsyncIterable<OpenRouterStreamChunk>;
+      ) as Promise<AsyncIterable<OpenRouterStreamChunk>>;
+
+    let stream: AsyncIterable<OpenRouterStreamChunk>;
+    try {
+      try {
+        stream = await send(maxTokens);
+      } catch (err) {
+        // Refused before any text was streamed: retry once with what the
+        // credits cover (see sendPrompt).
+        const lower = retryLimit(
+          err,
+          maxTokens,
+          config.maxTokens !== undefined,
+        );
+        if (lower === undefined) throw err;
+        maxTokens = lower;
+        stream = await send(maxTokens);
+      }
     } catch (err) {
       const described = describeOpenRouterError(err);
       onChunk({
@@ -532,6 +751,8 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
     let resolvedModel = model;
     let inputTokens = 0;
     let outputTokens = 0;
+    let finishReason: string | null | undefined;
+    let hadReasoning = false;
 
     try {
       for await (const chunk of stream) {
@@ -541,6 +762,8 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
           outputTokens = chunk.usage.completionTokens ?? outputTokens;
         }
         for (const choice of chunk.choices ?? []) {
+          if (choice.finishReason) finishReason = choice.finishReason;
+          if (choice.delta?.reasoning) hadReasoning = true;
           const piece = choice.delta?.content ?? "";
           if (piece) {
             fullContent += piece;
@@ -558,6 +781,28 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
       throw described;
     }
 
+    let outcome: ReplyOutcome;
+    try {
+      outcome = replyOutcome({
+        model: resolvedModel,
+        text: fullContent,
+        finishReason,
+        hadReasoning,
+        maxTokens,
+        inputTokens,
+        outputTokens,
+      });
+    } catch (err) {
+      onChunk({
+        type: "error",
+        content: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    }
+    if (outcome.note) {
+      fullContent += outcome.note;
+      onChunk({ type: "text", content: outcome.note });
+    }
     onChunk({ type: "done", content: "" });
     const durationMs = Date.now() - startTime;
 
@@ -567,7 +812,7 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
       inputTokens,
       outputTokens,
       durationMs,
-      metadata: { provider: PROVIDER_NAME, mode: "sdk" },
+      metadata: { provider: PROVIDER_NAME, mode: "sdk", ...outcome.metadata },
     };
   }
 
@@ -636,6 +881,13 @@ class OpenRouterProvider implements AIAgentProvider {
 
   /** Drops every per-profile reference so a stopped profile keeps nothing in memory. */
   dispose(): void {
+    // A request still running when the plugin stops or reloads is aborted,
+    // so OpenRouter stops writing, and charging the key for, an answer
+    // nobody receives (BOFF-36286).
+    for (const session of this.sessions.values()) {
+      session.abortController?.abort();
+      session.abortController = null;
+    }
     this.sessions.clear();
     this.cachedApiKey = undefined;
     this.adapter = null;
@@ -784,6 +1036,15 @@ class OpenRouterProvider implements AIAgentProvider {
         metadata: result.metadata,
       };
     } catch (err) {
+      // A reply without answer text was still billed: count its tokens.
+      // (First, because counting marks the session active again.)
+      if (err instanceof OpenRouterEmptyReplyError) {
+        await this.updateSessionStats(
+          session,
+          err.inputTokens,
+          err.outputTokens,
+        );
+      }
       session.status = "error";
       session.updatedAt = new Date().toISOString();
 
@@ -796,7 +1057,10 @@ class OpenRouterProvider implements AIAgentProvider {
 
       throw err;
     } finally {
-      session.abortController = null;
+      // Only this request's controller: a newer request may own the field.
+      if (session.abortController === abortController) {
+        session.abortController = null;
+      }
     }
   }
 
@@ -856,6 +1120,15 @@ class OpenRouterProvider implements AIAgentProvider {
         metadata: result.metadata,
       };
     } catch (err) {
+      // A reply without answer text was still billed: count its tokens.
+      // (First, because counting marks the session active again.)
+      if (err instanceof OpenRouterEmptyReplyError) {
+        await this.updateSessionStats(
+          session,
+          err.inputTokens,
+          err.outputTokens,
+        );
+      }
       session.status = "error";
       session.updatedAt = new Date().toISOString();
 
@@ -868,7 +1141,10 @@ class OpenRouterProvider implements AIAgentProvider {
 
       throw err;
     } finally {
-      session.abortController = null;
+      // Only this request's controller: a newer request may own the field.
+      if (session.abortController === abortController) {
+        session.abortController = null;
+      }
     }
   }
 
