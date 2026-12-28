@@ -1036,9 +1036,8 @@ class OpenRouterProvider implements AIAgentProvider {
         metadata: result.metadata,
       };
     } catch (err) {
-      session.status = "error";
-      session.updatedAt = new Date().toISOString();
       // A reply without answer text was still billed: count its tokens.
+      // (First, because counting marks the session active again.)
       if (err instanceof OpenRouterEmptyReplyError) {
         await this.updateSessionStats(
           session,
@@ -1046,6 +1045,8 @@ class OpenRouterProvider implements AIAgentProvider {
           err.outputTokens,
         );
       }
+      session.status = "error";
+      session.updatedAt = new Date().toISOString();
 
       const errorMsg = err instanceof Error ? err.message : "Unknown error";
       this.logIngester?.append({
@@ -1119,9 +1120,8 @@ class OpenRouterProvider implements AIAgentProvider {
         metadata: result.metadata,
       };
     } catch (err) {
-      session.status = "error";
-      session.updatedAt = new Date().toISOString();
       // A reply without answer text was still billed: count its tokens.
+      // (First, because counting marks the session active again.)
       if (err instanceof OpenRouterEmptyReplyError) {
         await this.updateSessionStats(
           session,
@@ -1129,6 +1129,8 @@ class OpenRouterProvider implements AIAgentProvider {
           err.outputTokens,
         );
       }
+      session.status = "error";
+      session.updatedAt = new Date().toISOString();
 
       const errorMsg = err instanceof Error ? err.message : "Unknown error";
       this.logIngester?.append({

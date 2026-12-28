@@ -331,13 +331,19 @@ describe("a reply without answer text is an error (BOFF-36504)", () => {
         listSessions(): Promise<
           Array<{
             id: string;
+            status: string;
             stats: { inputTokens: number; outputTokens: number };
           }>
         >;
       }
     ).listSessions();
-    const stats = (await listed).find((x) => x.id === id)?.stats;
-    expect(stats).toMatchObject({ inputTokens: 3, outputTokens: 7 });
+    const listedSession = (await listed).find((x) => x.id === id);
+    expect(listedSession?.stats).toMatchObject({
+      inputTokens: 3,
+      outputTokens: 7,
+    });
+    // Counting the tokens does not hide the failure.
+    expect(listedSession?.status).toBe("error");
   });
 
   it("an empty reply without reasoning", async () => {
