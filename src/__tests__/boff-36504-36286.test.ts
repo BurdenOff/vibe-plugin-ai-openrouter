@@ -226,6 +226,21 @@ describe("default output limit follows the model (BOFF-36504)", () => {
     expect(await defaultMaxTokens("tiny-context/model", 3_000)).toBe(4_744);
   });
 
+  it("counts the session's system prompt in the room it leaves", async () => {
+    const p = provider();
+    const id = (
+      await p.createSession({
+        name: "t",
+        agentType: "openrouter",
+        model: "tiny-context/model",
+        systemPrompt: "s".repeat(3_000),
+      })
+    ).id;
+    await p.sendPrompt(id, "p".repeat(3_000));
+    // 6000 - 6000/3 - 256 = 3744
+    expect(requests.at(-1)?.maxTokens).toBe(3_744);
+  });
+
   it("keeps 4096 for a model it does not know", async () => {
     clearModelsCache();
     expect(await defaultMaxTokens("unknown/model", 10)).toBe(4_096);
@@ -305,6 +320,24 @@ describe("a reply without answer text is an error (BOFF-36504)", () => {
     ).rejects.toThrow("raise the session's token limit");
     expect(chunks.at(-1)?.type).toBe("error");
     expect(chunks.some((c) => c.type === "done")).toBe(false);
+  });
+
+  it("still counts the billed tokens of an empty reply", async () => {
+    const p = provider();
+    const id = await session(p, "think/model");
+    await expect(p.sendPrompt(id, "story")).rejects.toThrow("wrote no answer");
+    const listed = (
+      p as unknown as {
+        listSessions(): Promise<
+          Array<{
+            id: string;
+            stats: { inputTokens: number; outputTokens: number };
+          }>
+        >;
+      }
+    ).listSessions();
+    const stats = (await listed).find((x) => x.id === id)?.stats;
+    expect(stats).toMatchObject({ inputTokens: 3, outputTokens: 7 });
   });
 
   it("an empty reply without reasoning", async () => {

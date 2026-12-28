@@ -372,6 +372,22 @@ interface ReplyOutcome {
 }
 
 /**
+ * A reply without answer text. It still carries the tokens OpenRouter
+ * reported, because the request was billed: the session's usage counts them
+ * (BOFF-36504).
+ */
+export class OpenRouterEmptyReplyError extends Error {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  constructor(message: string, inputTokens: number, outputTokens: number) {
+    super(message);
+    this.name = "OpenRouterEmptyReplyError";
+    this.inputTokens = inputTokens;
+    this.outputTokens = outputTokens;
+  }
+}
+
+/**
  * Judge a finished reply (BOFF-36504). A reply cut at the length limit gets
  * a note and `truncated: true`; a reply without any answer text is an error
  * that names the cause, never an empty "completed" reply. A reasoning model
@@ -383,6 +399,8 @@ export function replyOutcome(input: {
   finishReason: string | null | undefined;
   hadReasoning: boolean;
   maxTokens: number;
+  inputTokens?: number;
+  outputTokens?: number;
 }): ReplyOutcome {
   const { model, text, finishReason, hadReasoning, maxTokens } = input;
   const cut = finishReason === "length";
@@ -395,9 +413,11 @@ export function replyOutcome(input: {
     } else {
       message = `${model} returned an empty reply${finishReason ? ` (finish reason: ${finishReason})` : ""}. Next step: send the message again, or choose another model.`;
     }
-    const error = new Error(`${DISPLAY_NAME}: ${message}`);
-    error.name = "OpenRouterEmptyReplyError";
-    throw error;
+    throw new OpenRouterEmptyReplyError(
+      `${DISPLAY_NAME}: ${message}`,
+      input.inputTokens ?? 0,
+      input.outputTokens ?? 0,
+    );
   }
   return {
     note: cut ? lengthLimitNote(maxTokens) : "",
@@ -604,7 +624,11 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
     let maxTokens =
-      config.maxTokens ?? (await defaultMaxTokens(model, prompt.length));
+      config.maxTokens ??
+      (await defaultMaxTokens(
+        model,
+        prompt.length + (config.systemPrompt?.length ?? 0),
+      ));
     const send = (limit: number) =>
       client.chat.send(
         {
@@ -645,6 +669,8 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
       finishReason: result.choices.find((c) => c.finishReason)?.finishReason,
       hadReasoning: result.choices.some((c) => Boolean(c.message?.reasoning)),
       maxTokens,
+      inputTokens: result.usage?.promptTokens ?? 0,
+      outputTokens: result.usage?.completionTokens ?? 0,
     });
 
     return {
@@ -674,7 +700,11 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
     const startTime = Date.now();
     const model = config.model || DEFAULT_MODEL;
     let maxTokens =
-      config.maxTokens ?? (await defaultMaxTokens(model, prompt.length));
+      config.maxTokens ??
+      (await defaultMaxTokens(
+        model,
+        prompt.length + (config.systemPrompt?.length ?? 0),
+      ));
     const send = (limit: number) =>
       client.chat.send(
         {
@@ -759,6 +789,8 @@ class OpenRouterSdkAdapter implements ProviderAdapter {
         finishReason,
         hadReasoning,
         maxTokens,
+        inputTokens,
+        outputTokens,
       });
     } catch (err) {
       onChunk({
@@ -1006,6 +1038,14 @@ class OpenRouterProvider implements AIAgentProvider {
     } catch (err) {
       session.status = "error";
       session.updatedAt = new Date().toISOString();
+      // A reply without answer text was still billed: count its tokens.
+      if (err instanceof OpenRouterEmptyReplyError) {
+        await this.updateSessionStats(
+          session,
+          err.inputTokens,
+          err.outputTokens,
+        );
+      }
 
       const errorMsg = err instanceof Error ? err.message : "Unknown error";
       this.logIngester?.append({
@@ -1081,6 +1121,14 @@ class OpenRouterProvider implements AIAgentProvider {
     } catch (err) {
       session.status = "error";
       session.updatedAt = new Date().toISOString();
+      // A reply without answer text was still billed: count its tokens.
+      if (err instanceof OpenRouterEmptyReplyError) {
+        await this.updateSessionStats(
+          session,
+          err.inputTokens,
+          err.outputTokens,
+        );
+      }
 
       const errorMsg = err instanceof Error ? err.message : "Unknown error";
       this.logIngester?.append({
