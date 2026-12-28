@@ -53,6 +53,25 @@ mock.module("@openrouter/sdk", () => {
             ),
           );
         }
+        if (r.model === "buffered/model" && r.stream) {
+          // Five chunks that arrive in one network read: the SDK yields them
+          // without waiting, also after the request was aborted.
+          return Promise.resolve({
+            async *[Symbol.asyncIterator]() {
+              for (let i = 1; i <= 5; i++) {
+                yield {
+                  model: r.model,
+                  choices: [
+                    {
+                      delta: { content: `part ${i} ` },
+                      ...(i === 5 ? { finishReason: "stop" } : {}),
+                    },
+                  ],
+                };
+              }
+            },
+          });
+        }
         const cut = r.model === "cut/model";
         const think = r.model === "think/model";
         if (r.stream) {
@@ -410,6 +429,24 @@ describe("a higher default limit does not refuse a key with few credits (BOFF-36
 });
 
 describe("stopping the plugin aborts a running request (BOFF-36286)", () => {
+  it("no text arrives after the plugin stopped, also from chunks already read", async () => {
+    const p = provider();
+    const id = await session(p, "buffered/model");
+    const texts: string[] = [];
+    const outcome = await p
+      .streamPrompt(id, "story", undefined, (c) => {
+        if (c.type !== "text") return;
+        texts.push(c.content);
+        if (texts.length === 1) p.dispose();
+      })
+      .then(
+        () => "answered",
+        (e: unknown) => (e instanceof Error ? e.name : String(e)),
+      );
+    expect(texts).toEqual(["part 1 "]);
+    expect(outcome).toBe("AbortError");
+  });
+
   it("dispose() aborts the HTTP request that is still running", async () => {
     const p = provider();
     const id = await session(p, "hold/model");
